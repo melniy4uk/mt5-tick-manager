@@ -1,6 +1,29 @@
-import pandas as pd
+from datetime import date
 
-from mt5_tick_manager.storage import ParquetTickStorage
+import pandas as pd
+import pytest
+
+from mt5_tick_manager.storage import ParquetTickStorage, utc
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("01.02.2025", "2025-02-01"),
+        ("1.2.2025 14:30", "2025-02-01 14:30"),
+        ("01.02.2025 03:00:00.123+03:00", "2025-02-01 00:00:00.123"),
+        (date(2025, 2, 1), "2025-02-01"),
+        ("2025-02-01", "2025-02-01"),
+    ],
+)
+def test_utc_date_formats(value, expected):
+    assert utc(value) == pd.Timestamp(expected, tz="UTC")
+
+
+@pytest.mark.parametrize("value", ["01.13.2025", "29.02.2025"])
+def test_invalid_day_first_date_is_not_reinterpreted(value):
+    with pytest.raises(ValueError):
+        utc(value)
 
 
 def test_read_ticks_across_month_boundary(tmp_path):

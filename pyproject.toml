@@ -8,8 +8,18 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "filelock>=4.6.2",
     "pandas>=3.1.2",
     "pyarrow>=26.0.1",
+    "tqdm>=4.70.2",
+]
+
+[project.scripts]
+mt5-ticks = "mt5_tick_manager.cli:main"
+
+[project.optional-dependencies]
+mt5 = [
+    "metatrader5>=5.0.6231 ; sys_platform == 'win32'",
 ]
 
 [build-system]
@@ -18,5 +28,6 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "pandas-stubs>=3.1.2.261202",
     "pytest>=9.2.0",
 ]
