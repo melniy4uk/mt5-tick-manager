@@ -13,7 +13,7 @@ from .dates import Timestamp, sync_bounds
 from .exceptions import ValidationError
 from .logging_config import configure_logging
 from .models import HistoryInfo, SyncStats
-from .source import TickSource
+from .source import MT5Source, TickSource, candle_period
 from .storage import ParquetTickStorage
 from .sync import SyncSession, instrument_info
 from .validation import Calendar, ValidationReport, validate_history
@@ -166,6 +166,54 @@ class TickManager:
     def last_tick(self, symbol: str) -> dict | None:
         ticks = self.last_ticks(symbol, 1)
         return None if ticks.empty else ticks.to_dict("records")[0]
+
+    def get_candles(
+        self,
+        symbol: str,
+        timeframe: str,
+        start: Timestamp | None = None,
+        end: Timestamp | None = None,
+        *,
+        count: int | None = None,
+        include_current: bool = False,
+    ) -> pd.DataFrame:
+        """Request native MT5 bars by UTC opening time or by terminal position."""
+        self._storage.symbol_dir(symbol)
+        period = candle_period(timeframe)
+        if self._source is not None:
+            raise ValidationError(
+                "Native candles require the default MT5 source; use ohlcv for local ticks"
+            )
+        if start is not None:
+            if count is not None or include_current:
+                raise ValidationError(
+                    "count and include_current are only for positional requests"
+                )
+            bounds = sync_bounds(start, end, None, _now())
+        else:
+            if end is not None:
+                raise ValidationError("end requires start")
+            count = 100 if count is None else count
+            if type(count) is not int or count < 1:
+                raise ValidationError("count must be a positive integer")
+            bounds = None
+        session = SyncSession(self._storage, self.config, None, SyncStats())
+        with session.stack:
+            source = session.retry(
+                lambda: session.stack.enter_context(MT5Source()), connect=True
+            )
+            session.retry(lambda: source.instrument(symbol))
+            bars = session.retry(
+                lambda: source.rates(
+                    symbol,
+                    period,
+                    bounds=bounds,
+                    count=count,
+                    include_current=include_current,
+                )
+            )
+        logger.info("Received %d MT5 candles for %s (%s)", len(bars), symbol, period)
+        return bars
 
     def ohlcv(
         self,

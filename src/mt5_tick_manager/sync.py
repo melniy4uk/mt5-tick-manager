@@ -127,7 +127,7 @@ class SyncSession:
         self.stats = stats
         self.stack = ExitStack()
 
-    def _retry[T](self, action: Callable[[], T], *, connect: bool = False) -> T:
+    def retry[T](self, action: Callable[[], T], *, connect: bool = False) -> T:
         for attempt in range(self.config.retries + 1):
             try:
                 return action()
@@ -148,13 +148,13 @@ class SyncSession:
 
     def _prepare(self, directory: Path, symbol: str) -> TickSource:
         if self.source is None:
-            self.source = self._retry(
+            self.source = self.retry(
                 lambda: self.stack.enter_context(MT5Source()), connect=True
             )
         source = self.source
         _bind_server(directory.parent, source, self.config.lock_timeout)
         if isinstance(source, MT5Source):
-            details = self._retry(lambda: source.instrument(symbol))
+            details = self.retry(lambda: source.instrument(symbol))
             if details != instrument_info(directory):
                 _save(directory / _INSTRUMENT, details)
         return source
@@ -168,7 +168,7 @@ class SyncSession:
     ) -> Iterator[TickBatch]:
         for begin, finish in chunks(pending, size):
             logger.debug("Fetch %s [%s, %s)", symbol, begin, finish)
-            frame = self._retry(
+            frame = self.retry(
                 lambda a=begin, b=finish: source.fetch(
                     symbol, a.to_pydatetime(), b.to_pydatetime()
                 )

@@ -5,9 +5,34 @@ from typing import Protocol, Self
 
 import pandas as pd
 
-from .exceptions import DataFetchError, MT5ConnectionError, SymbolNotFoundError
+from .exceptions import (
+    DataFetchError,
+    MT5ConnectionError,
+    SymbolNotFoundError,
+    ValidationError,
+)
 
 logger = logging.getLogger(__name__)
+
+
+_PERIODS = {
+    **{f"{n}min": f"M{n}" for n in (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30)},
+    **{f"{n}h": f"H{n}" for n in (1, 2, 3, 4, 6, 8, 12)},
+    "1d": "D1",
+    "1w": "W1",
+    "1mo": "MN1",
+}
+_RATE_COLUMNS = ["open", "high", "low", "close", "tick_volume", "spread", "real_volume"]
+
+
+def candle_period(timeframe: str) -> str:
+    value = timeframe.strip().lower()
+    if value.endswith("m") and value[:-1].isdigit():
+        value += "in"
+    period = _PERIODS.get(value, value.upper())
+    if period not in _PERIODS.values():
+        raise ValidationError(f"Unsupported MT5 timeframe: {timeframe}")
+    return period
 
 
 class TickSource(Protocol):
@@ -77,6 +102,43 @@ class MT5Source:
                 "MT5 broker or server changed during synchronization"
             )
 
+    def rates(
+        self,
+        symbol: str,
+        period: str,
+        *,
+        bounds: tuple[pd.Timestamp, pd.Timestamp] | None,
+        count: int | None,
+        include_current: bool,
+    ) -> pd.DataFrame:
+        timeframe = getattr(self._mt5, f"TIMEFRAME_{period}")
+        if bounds is not None:
+            start, end = bounds
+            operation = "copy_rates_range"
+            # MT5 includes both endpoints; bar opening times have second resolution.
+            rows = self._mt5.copy_rates_range(
+                symbol,
+                timeframe,
+                start.floor("s").to_pydatetime(),
+                end.floor("s").to_pydatetime(),
+            )
+        else:
+            operation = "copy_rates_from_pos"
+            rows = self._mt5.copy_rates_from_pos(
+                symbol, timeframe, 0 if include_current else 1, count
+            )
+        frame = self._response(rows, operation, symbol)
+        if frame.empty:
+            return pd.DataFrame(
+                columns=_RATE_COLUMNS, index=pd.DatetimeIndex([], tz="UTC", name="time")
+            )
+        if not {"time", *_RATE_COLUMNS}.issubset(frame.columns):
+            raise DataFetchError(f"Invalid MT5 candle schema for {symbol}")
+        frame.index = pd.to_datetime(frame["time"], unit="s", utc=True)
+        if bounds is not None:
+            frame = frame.loc[(frame.index >= bounds[0]) & (frame.index < bounds[1])]
+        return frame[_RATE_COLUMNS].sort_index(kind="stable")
+
     def fetch(self, symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
         # The MT5 API takes inclusive second bounds. The manager filters all
         # sources to the exact millisecond interval before committing the batch.
@@ -86,9 +148,12 @@ class MT5Source:
             pd.Timestamp(end).ceil("s").to_pydatetime(),
             self._mt5.COPY_TICKS_ALL,
         )
-        if ticks is None or not len(ticks):
+        return self._response(ticks, "copy_ticks_range", symbol)
+
+    def _response(self, rows, operation: str, symbol: str) -> pd.DataFrame:
+        if rows is None or not len(rows):
             status = self._mt5.last_error()
-            if ticks is None or status[0] < 0:
-                raise self._error(f"copy_ticks_range({symbol})", DataFetchError, status)
+            if rows is None or status[0] < 0:
+                raise self._error(f"{operation}({symbol})", DataFetchError, status)
         self._check_server()
-        return pd.DataFrame(ticks)
+        return pd.DataFrame(rows)
