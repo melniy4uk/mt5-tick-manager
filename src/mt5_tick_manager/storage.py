@@ -3,6 +3,7 @@ import logging
 import ntpath
 import re
 import sqlite3
+import sys
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from itertools import chain
@@ -16,7 +17,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .dates import Interval, Timestamp, merge_intervals, utc
+from .exceptions import StorageError
 from .models import HistoryInfo
+
+if sys.platform == "win32":
+    from ._windows import open_shared, replace_open_file
 
 logger = logging.getLogger(__name__)
 type TickBatch = tuple[pd.Timestamp, pd.Timestamp, pd.DataFrame]
@@ -41,13 +46,27 @@ def empty_ticks() -> pd.DataFrame:
     )
 
 
+@contextmanager
+def _open_parquet(path: Path) -> Iterator[pq.ParquetFile]:
+    # Keep one snapshot per month, even while the caller pauses between batches.
+    if sys.platform == "win32":
+        with (
+            open(path, "rb", opener=open_shared) as stream,
+            pq.ParquetFile(stream) as file,
+        ):
+            yield file
+    else:
+        with pq.ParquetFile(path) as file:
+            yield file
+
+
 def coverage(path: Path, footer: pq.FileMetaData | None = None) -> list[Interval]:
     if footer is None:
         if not path.exists():
             return []
-        metadata = pq.read_metadata(path).metadata or {}
-    else:
-        metadata = footer.metadata or {}
+        with _open_parquet(path) as file:
+            footer = file.metadata
+    metadata = footer.metadata or {}
     intervals = json.loads(metadata.get(_COVERAGE, b"[]"))
     month = pd.Timestamp(path.stem, tz="UTC")
     result = [(utc(start), utc(end)) for start, end in intervals]
@@ -255,7 +274,13 @@ def _atomic_output(path: Path) -> Iterator[IO[bytes]]:
         ) as temp:
             temp_path = Path(temp.name)
             yield temp
-        temp_path.replace(path)
+        try:
+            temp_path.replace(path)
+        except PermissionError as exc:
+            if sys.platform != "win32" or exc.winerror not in (5, 32):
+                raise
+            # MoveFileEx can reject an open target even with FILE_SHARE_DELETE.
+            replace_open_file(temp_path, path)
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
@@ -299,7 +324,7 @@ def update_month(
             column_encoding={"time_msc": "DELTA_BINARY_PACKED"},
             sorting_columns=[pq.SortingColumn(schema.get_field_index("time_msc"))],
         ) as writer,
-        pq.ParquetFile(path) if path.exists() else nullcontext() as file,
+        _open_parquet(path) if path.exists() else nullcontext() as file,
     ):
         existing = iter(())
         if file is not None:
@@ -385,7 +410,8 @@ class ParquetTickStorage:
     def __init__(self, data_dir: Path | str) -> None:
         self._data_dir = Path(data_dir)
 
-    def symbol_dir(self, symbol: str) -> Path:
+    @staticmethod
+    def validate_symbol(symbol: str) -> None:
         if (
             not symbol
             or symbol in {".", ".."}
@@ -394,7 +420,21 @@ class ParquetTickStorage:
             or ntpath.isreserved(symbol)
         ):
             raise ValueError("symbol must be a single directory name")
-        return self._data_dir / symbol
+
+    def symbol_dir(self, symbol: str, *, create: bool = False) -> Path:
+        self.validate_symbol(symbol)
+        directory = self._data_dir / symbol
+        if create:
+            directory.mkdir(parents=True, exist_ok=True)
+        # Check *after* mkdir in case another process created a differently
+        # cased directory first. WindowsPath equality ignores case.
+        if sys.platform == "win32" and directory.exists():
+            actual = directory.resolve(strict=True).name
+            if actual != symbol:
+                raise StorageError(
+                    f"Symbol {symbol!r} conflicts with existing directory {actual!r}"
+                )
+        return directory
 
     def files(self, symbol: str) -> Iterator[Path]:
         for path in sorted(self.symbol_dir(symbol).glob("*.parquet")):
@@ -415,21 +455,21 @@ class ParquetTickStorage:
         intervals = []
         first = last = None
         for path in self.files(symbol):
-            metadata = pq.read_metadata(path)
-            size += path.stat().st_size
-            count += metadata.num_rows
-            intervals.extend(coverage(path, metadata))
-            if not metadata.num_rows:
-                continue
-            index = metadata.schema.names.index("time_msc")
-            stats = [
-                metadata.row_group(i).column(index).statistics
-                for i in range(metadata.num_row_groups)
-            ]
-            if all(s is not None and s.has_min_max for s in stats):
-                low, high = min(s.min for s in stats), max(s.max for s in stats)
-            else:
-                with pq.ParquetFile(path, metadata=metadata) as file:
+            with _open_parquet(path) as file:
+                metadata = file.metadata
+                size += path.stat().st_size
+                count += metadata.num_rows
+                intervals.extend(coverage(path, metadata))
+                if not metadata.num_rows:
+                    continue
+                index = metadata.schema.names.index("time_msc")
+                stats = [
+                    metadata.row_group(i).column(index).statistics
+                    for i in range(metadata.num_row_groups)
+                ]
+                if all(s is not None and s.has_min_max for s in stats):
+                    low, high = min(s.min for s in stats), max(s.max for s in stats)
+                else:
                     low = high = None
                     for batch in file.iter_batches(_BATCH_SIZE, columns=["time_msc"]):
                         times = batch.column(0).to_pandas()
@@ -478,7 +518,7 @@ class ParquetTickStorage:
                 continue
             if right is not None and month >= right:
                 break
-            with pq.ParquetFile(path) as file:
+            with _open_parquet(path) as file:
                 groups = _range_groups(file.metadata, lower, upper)
                 yield from _read_batches(file, groups, fields, batch_size, lower, upper)
 
@@ -505,7 +545,7 @@ class ParquetTickStorage:
         for path in reversed(list(self.files(symbol))):
             if not count:
                 break
-            with pq.ParquetFile(path) as file:
+            with _open_parquet(path) as file:
                 groups, rows = _tail_groups(file.metadata, count)
                 skip = max(0, rows - count)
                 frames = _read_batches(file, groups, fields, _BATCH_SIZE, skip=skip)

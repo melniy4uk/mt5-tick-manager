@@ -11,7 +11,7 @@ import pandas as pd
 from pandas.api.types import is_float_dtype, is_integer_dtype
 
 from .dates import Interval, Timestamp, merge_intervals, missing_intervals, utc
-from .storage import TICK_TYPES, ParquetTickStorage, coverage
+from .storage import TICK_TYPES, ParquetTickStorage, _open_parquet, coverage
 
 logger = logging.getLogger(__name__)
 
@@ -290,7 +290,9 @@ def validate_history(
         ):
             continue
         try:
-            frame = pd.read_parquet(path, engine="pyarrow")
+            with _open_parquet(path) as file:
+                footer = file.metadata
+                frame = file.read().to_pandas()
         except (OSError, ValueError, TypeError) as exc:
             report._add(path, "read_error", str(exc))
             continue
@@ -298,7 +300,7 @@ def validate_history(
             frame, path, report, begin, stop, max_spread, duplicate_threshold, digits
         )
         try:
-            intervals = coverage(path)
+            intervals = coverage(path, footer)
         except (OSError, ValueError, TypeError, OverflowError) as exc:
             report._add(path, "coverage", str(exc))
             continue

@@ -46,6 +46,13 @@ def _batch(frame: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> pd.Da
     times = frame["time_msc"]
     if times.isna().any() or not pd.api.types.is_integer_dtype(times):
         raise ValidationError("time_msc must contain integer milliseconds")
+    seconds = frame["time"]
+    if seconds.isna().any() or not pd.api.types.is_integer_dtype(seconds):
+        raise ValidationError("time must contain integer seconds")
+    # Check even the rows about to be clipped. A unit mismatch can otherwise
+    # turn a nonempty reply into permanently cached empty coverage.
+    if (seconds != times // 1000).any():
+        raise ValidationError("time disagrees with time_msc")
     inside = times.between(
         start.value // 1_000_000, end.value // 1_000_000, inclusive="left"
     )
@@ -258,11 +265,11 @@ class SyncSession:
             with self.stack:
                 for symbol in dict.fromkeys(symbols):
                     try:
-                        directory = self.storage.symbol_dir(symbol)
-                        if bounds and bounds[0] == bounds[1]:
+                        empty = bounds is not None and bounds[0] == bounds[1]
+                        directory = self.storage.symbol_dir(symbol, create=not empty)
+                        if empty:
                             results[symbol] = 0
                             continue
-                        directory.mkdir(parents=True, exist_ok=True)
                         # Coverage must be read *after* taking the lock, not just before replacement.
                         try:
                             with FileLock(

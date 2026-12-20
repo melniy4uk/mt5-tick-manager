@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -217,6 +218,17 @@ def test_failed_update_preserves_original_and_removes_temp(path, monkeypatch, fa
         update_month(path, replies(), [], row_group_size=1)
     assert path.read_bytes() == before
     assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file sharing modes")
+def test_external_reader_denying_replace_preserves_month(path):
+    update_month(path, [batch(0, 1, ticks([0]))], [(START, START + MS)])
+    before = path.read_bytes()
+    with path.open("rb"), pytest.raises(PermissionError):
+        update_month(path, [batch(1, 2, ticks([1]))], [(START, START + 2 * MS)])
+    assert path.read_bytes() == before
+    assert list(path.parent.iterdir()) == [path]
+    assert update_month(path, [batch(1, 2, ticks([1]))], [(START, START + 2 * MS)]) == 1
 
 
 def test_reject_invalid_batches_and_group_size(path):

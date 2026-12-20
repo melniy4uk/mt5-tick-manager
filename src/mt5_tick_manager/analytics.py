@@ -1,5 +1,7 @@
 """Analytics for MT5 tick DataFrames. All timestamps are derived from time_msc in UTC."""
 
+from array import array
+from collections.abc import Iterator
 from datetime import timedelta
 from decimal import Decimal
 from math import isfinite
@@ -88,10 +90,9 @@ def _ohlcv(rows: pd.DataFrame, groups: str | pd.Index) -> pd.DataFrame:
 def candles(ticks: pd.DataFrame, timeframe: str, price: Price = "bid") -> pd.DataFrame:
     """OHLC and valid tick count per nonempty UTC bucket, indexed by bucket start."""
     duration = _duration(timeframe)
-    rows = pd.DataFrame(
-        {"time": _times(ticks).dt.floor(duration), "price": _prices(ticks, price)}
-    )
-    return _ohlcv(rows.dropna(), "time")
+    rows = _ordered(ticks, price)
+    rows["time"] = rows["time"].dt.floor(duration)
+    return _ohlcv(rows, "time")
 
 
 def spread_stats(
@@ -148,16 +149,42 @@ def _trade_volume(frame: pd.DataFrame) -> pd.Series:
     return amount.where(trades)
 
 
+def _chronological(rows: pd.DataFrame) -> pd.DataFrame:
+    rows = rows.dropna()
+    if not rows["time"].is_monotonic_increasing:
+        rows = rows.sort_values("time", kind="stable")
+    return rows
+
+
 def _ordered(
     frame: pd.DataFrame, price: Price, *, trades: bool = False
 ) -> pd.DataFrame:
     rows = pd.DataFrame({"time": _times(frame), "price": _prices(frame, price)})
     if trades:
         rows["volume"] = _trade_volume(frame)
-    rows = rows.dropna()
-    if not rows["time"].is_monotonic_increasing:
-        rows = rows.sort_values("time", kind="stable")
-    return rows
+    return _chronological(rows)
+
+
+def _point_rows(
+    frame: pd.DataFrame, price: Price
+) -> tuple[pd.DataFrame, Iterator[Decimal]]:
+    """Stream decimal prices for threshold comparisons without a Decimal column."""
+    if price != "mid":
+        rows = _ordered(frame, price)
+        return rows, (Decimal(str(value)) for value in rows["price"])
+
+    # Averaging floats first can push a move exactly at the threshold below it.
+    rows = _chronological(
+        pd.DataFrame(
+            {
+                "time": _times(frame),
+                "bid": _valid(frame, "bid"),
+                "ask": _valid(frame, "ask"),
+            }
+        )
+    )
+    quotes = zip(rows.pop("bid"), rows.pop("ask"), strict=True)
+    return rows, ((Decimal(str(b)) + Decimal(str(a))) / 2 for b, a in quotes)
 
 
 def tick_bars(frame: pd.DataFrame, ticks: int, price: Price = "bid") -> pd.DataFrame:
@@ -176,17 +203,21 @@ def range_bars(
     Index by first tick, count valid ticks as volume and keep the partial final bar.
     """
     step = _step(points, point_size)
-    rows = _ordered(frame, price)
+    rows, prices = _point_rows(frame, price)
     groups = []
+    mids = array("d")
     group = 0
     low, high = Decimal("Infinity"), Decimal(0)
-    for value in rows["price"]:
+    for current in prices:
         groups.append(group)
-        current = Decimal(str(value))
+        if price == "mid":
+            mids.append(float(current))
         low, high = min(low, current), max(high, current)
         if high - low >= step:
             group += 1
             low, high = Decimal("Infinity"), Decimal(0)
+    if price == "mid":
+        rows["price"] = mids
     return _ohlcv(rows, pd.Index(groups, dtype="int64"))
 
 
@@ -223,12 +254,11 @@ def renko(
     tick count (including the anchor); further bricks at that tick get zero.
     """
     step = _step(points, point_size)
-    rows = _ordered(frame, price)
+    rows, prices = _point_rows(frame, price)
     bricks = []
     anchor = None
     count = 0
-    for time, value in rows.itertuples(index=False, name=None):
-        current = Decimal(str(value))
+    for time, current in zip(rows["time"], prices, strict=True):
         if anchor is None:
             anchor = current
         count += 1
@@ -245,7 +275,7 @@ def renko(
             )
             count = 0
     if not bricks:
-        return _ohlcv(rows.iloc[:0], "time")
+        return _ohlcv(rows.iloc[:0].assign(price=0.0), "time")
     return pd.DataFrame(
         bricks, columns=["time", "open", "high", "low", "close", "volume"]
     ).set_index("time")

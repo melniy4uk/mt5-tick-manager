@@ -1,5 +1,6 @@
 import json
 import sys
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -177,6 +178,80 @@ def test_lock_and_directory_binding(tmp_path, source):
         manager.sync("B", period="1h")
     assert manager.list_symbols() == ["A"]
     source.fetch.assert_called_once()
+
+
+def test_symbol_case_cannot_alias_existing_history(tmp_path, source):
+    m = TickManager(tmp_path, source=source)
+    start, middle, end = "1.3.2025", "2.3.2025", "3.3.2025"
+    m.sync("EURUSD", start, middle)
+    source.fetch.reset_mock()
+    source.fetch.side_effect = lambda symbol, start, end: sample(start, 1.2)
+    if (tmp_path / "eurusd").exists():
+        with pytest.raises(StorageError, match="EURUSD"):
+            m.read_ticks("eurusd")
+        with pytest.raises(StorageError, match="EURUSD"):
+            m.sync("eurusd", start, middle)  # Already covered, no fetch required.
+        with pytest.raises(StorageError, match="EURUSD"):
+            m.sync("eurusd", middle, end)
+        source.fetch.assert_not_called()
+        assert m.list_symbols() == ["EURUSD"]
+    else:
+        # A case-sensitive filesystem can keep both instruments independently.
+        assert m.sync("eurusd", middle, end) == 1
+        assert m.read_ticks("eurusd").bid.tolist() == [1.2]
+    assert m.read_ticks("EURUSD").bid.tolist() == [1.1]
+
+
+@pytest.mark.parametrize("unit", ["s", "us", "fractional", "null"])
+def test_invalid_time_rejected_before_clipping_and_can_retry(tmp_path, source, unit):
+    m = TickManager(tmp_path, source=source)
+    start = NOW - pd.Timedelta("1h")
+    frame = sample(start)
+    if unit == "s":
+        frame["time_msc"] = frame["time"]
+    elif unit == "us":
+        frame["time_msc"] *= 1000
+    elif unit == "fractional":
+        frame["time"] += 0.5
+    else:
+        frame["time"] = pd.Series([pd.NA], dtype="Int64")
+    source.fetch.side_effect = [frame, sample(start)]
+    with pytest.raises(ValidationError, match="time"):
+        m.sync("A", start, NOW)
+    assert not m.history("A").covered_intervals
+    assert m.sync("A", start, NOW) == 1
+    assert m.history("A").covered_intervals == ((start, NOW),)
+    assert source.fetch.call_count == 2
+
+
+def test_mismatched_timestamp_rolls_back_entire_month(tmp_path, source):
+    m = TickManager(tmp_path, source=source)
+    m.sync("A", "1.3.2025", "2.3.2025")
+    path = tmp_path / "A" / "2025-03.parquet"
+    before = path.read_bytes()
+    bad = sample("2025-03-03")
+    bad["time"] += 1
+    source.fetch.side_effect = [sample("2025-03-02"), bad]
+    with pytest.raises(ValidationError, match="time_msc"):
+        m.sync("A", "2.3.2025", "4.3.2025")
+    assert path.read_bytes() == before
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_sync_while_reader_keeps_original_month(tmp_path, source):
+    m = TickManager(tmp_path, source=source, config=TickConfig(row_group_size=1))
+    symbol = "ÉURUSD"
+    m.sync(symbol, "1.3.2025", "3.3.2025")
+    local = TickManager(tmp_path)
+    with closing(local.iter_ticks(symbol, batch_size=1)) as reader:
+        assert next(reader).bid.tolist() == [1.1]
+        source.fetch.side_effect = lambda symbol, start, end: sample(start, 1.2)
+        assert m.resync(symbol, "2.3.2025", "4.3.2025") == 2
+        assert local.read_ticks(symbol).bid.tolist() == [1.1, 1.2, 1.2]
+        assert next(reader).bid.tolist() == [1.1]
+        assert list(reader) == []
+    assert local.history(symbol).tick_count == 3
+    assert not list(tmp_path.rglob("*.tmp"))
 
 
 def test_mt5_retries_and_shares_connection(tmp_path, terminal):
