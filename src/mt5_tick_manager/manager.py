@@ -178,7 +178,7 @@ class TickManager:
         include_current: bool = False,
     ) -> pd.DataFrame:
         """Request native MT5 bars by UTC opening time or by terminal position."""
-        self._storage.symbol_dir(symbol)
+        self._storage.validate_symbol(symbol)
         period = candle_period(timeframe)
         if self._source is not None:
             raise ValidationError(

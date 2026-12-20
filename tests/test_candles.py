@@ -66,6 +66,13 @@ def test_positional_candles(mt5, tmp_path, period, code, options, pos, n):
     mt5.copy_rates_from_pos.assert_called_once_with("A", code, pos, n)
 
 
+def test_native_candles_do_not_consult_local_symbol_directories(mt5, tmp_path):
+    (tmp_path / "EURUSD").mkdir()
+    mt5.copy_rates_from_pos.return_value = [bar(0)]
+    assert len(TickManager(tmp_path).get_candles("eurusd", "M5", count=1)) == 1
+    mt5.copy_rates_from_pos.assert_called_once_with("eurusd", 5, 1, 1)
+
+
 def test_native_empty_retry_and_failure(mt5, tmp_path):
     manager = TickManager(tmp_path, config=TickConfig(retries=1, retry_delay=0))
     mt5.copy_rates_from_pos.side_effect = [None, [], None]

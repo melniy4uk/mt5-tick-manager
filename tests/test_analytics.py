@@ -52,6 +52,16 @@ def test_candles_only_count_valid_prices_in_nonempty_buckets(price, expected):
         pd.testing.assert_frame_equal(candles(frame, "1min"), bars)
 
 
+def test_candles_sort_before_bucketing_preserving_same_millisecond_order():
+    frame = ticks([2000, 1000, 1000, 2000], bid=[1.2, 1.1, 1.05, 1.3])
+    frame.index = [1, 1, 0, 0]
+    original = frame.copy()
+    bars = candles(frame, "1min")
+    assert bars.index.tolist() == times(0)
+    assert bars.iloc[0].tolist() == [1.1, 1.3, 1.05, 1.3, 4]
+    pd.testing.assert_frame_equal(frame, original)
+
+
 def test_spread_stats_filter_invalid_and_crossed_quotes_but_keep_zero_spread():
     frame = ticks(
         range(9),
@@ -126,6 +136,35 @@ def test_range_bars_use_full_range_and_do_not_reuse_the_crossing_tick():
     ]
 
 
+def test_mid_range_closes_at_exact_threshold_and_keeps_tail():
+    frame = ticks(
+        [0, 1, 2],
+        bid=[1.10000, 1.10010, 1.10011],
+        ask=[1.10002, 1.10012, 1.10013],
+    )
+    bars = range_bars(frame, 10, 0.00001, price="mid")
+    assert bars.index.tolist() == times(0, 2)
+    assert bars.volume.tolist() == [2, 1]
+    assert bars.open.tolist() == [1.10001, 1.10012]
+    assert bars.close.tolist() == [1.10011, 1.10012]
+
+
+def test_mid_renko_exact_threshold_reversal_and_half_point_below():
+    # In time order the moves from the anchor are 9.5, 10 and 0 points.
+    frame = ticks(
+        [2, 0, 1, 3, 1],
+        bid=[1.10010, 1.10000, 1.10009, 1.10000, 0],
+        ask=[1.10012, 1.10002, 1.10012, 1.10002, 1.60000],
+    )
+    frame.index = [1, 1, 2, 2, 3]
+    assert renko(frame.iloc[1:3], 10, 0.00001, price="mid").empty
+    bars = renko(frame, 10, 0.00001, price="mid")
+    assert bars.index.tolist() == times(2, 3)
+    assert bars.open.tolist() == [1.10001, 1.10011]
+    assert bars.close.tolist() == [1.10011, 1.10001]
+    assert bars.volume.tolist() == [3, 1]
+
+
 def test_volume_bars_require_trade_flags_prefer_real_and_keep_whole_trades():
     frame = ticks(
         range(10),
@@ -189,8 +228,10 @@ def test_no_observations_preserve_output_schema(empty):
         candles(frame, "1h"),
         tick_bars(frame, 1),
         range_bars(frame, 2, 1),
+        range_bars(frame, 2, 1, price="mid"),
         volume_bars(frame, 1),
         renko(frame, 2, 1),
+        renko(frame, 2, 1, price="mid"),
     ):
         assert bars.empty and bars.columns.tolist() == OHLCV
         assert bars.index.name == "time"
